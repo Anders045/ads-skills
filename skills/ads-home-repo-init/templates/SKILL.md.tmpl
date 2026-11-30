@@ -1,0 +1,51 @@
+---
+name: ads-start
+description: Use in an ADS Home Repo when an authorized task is ready for a task branch, when it first needs to edit an unregistered business repository, or when resuming by exact ADS task ID.
+---
+
+# ADS 开工与续做
+
+先通过 `AGENTS.md` 校验并加载 Profile，再读取其中的 Home 工作流。追接口、查表或业务分析按工作流的「只读查询」用 `source` 逐仓选定版本。
+
+## 续做
+
+用户只给出完整 ADS 任务号时，从当前原 Home 或任务 Home 根运行续做命令。也可以通过 `--home-root` 指定原 Home 的绝对路径。
+
+```bash
+python3 -B .agents/skills/ads-start/scripts/ads_start.py resume --task-id "<EXACT_ADS_ID>"
+```
+
+读取返回的 `ledger`、`home` 和 `repositories`。查看实际工作树、共用 Git 目录、分支、基线、HEAD、状态和差异。差异分为基线到 HEAD、已暂存和未暂存，未跟踪文件列在状态里。子模块的工作文件在各自 Git 根检查。工作文件状态或差异需执行外部 Git 过滤器时，对应字段为 `null`，`working_tree_evidence` 给出原因。此时按已读取的 Git 身份及已提交、已暂存差异报告，工作文件状态保留待查。登记不完整或实际 Git 不一致时，报告具体路径和原因，暂停依赖该工作树的写入。缺任务号时请用户给出完整 ID。
+
+## 开工
+
+建立 Home 任务前，核对原 Home、完整全小写任务号、可检出的已确认 Home 基线和用户开工授权。开工命令用任务分支的 Git 配置验证基线及工作流指针。创建分支和撤回空工作树遵循 Git 门禁。基线校验失败时，只撤回本次创建且仍为空的任务工作树和对应分支。已知钩子会执行另需授权的外部动作时，先核对动作和范围并取得对应授权。需求任务号形如 `ads-req-20261128-1`。从本 Skill 目录运行：
+
+```bash
+python3 -B scripts/ads_start.py start --home-root "<ORIGINAL_HOME>" \
+  --task-id "<EXACT_ADS_ID>" --base "<APPROVED_HOME_BRANCH_OR_SHA>" \
+  --approved-by "<REVIEWER>" --evidence "<ACTUAL_APPROVAL>"
+```
+
+Home 检出完成后，在任务工作树执行 `post-checkout`，成功后写入任务账本。文件型钩子优先取原 Home 的有效路径，其次取任务工作树的有效路径，每次检出执行一次。开工成功后，在返回的工作树中打开本任务自己的 Codex Local 会话。
+
+原仓启用的配置式钩子需要任务 Git 上下文能解析出同一组命令。例如钩子仅由原仓的 `includeIf.onbranch:main` 启用时，工具会拒绝继续并报告两处路径。Home 开工在工作树仍为空时发现差异，会按 Git 门禁撤回。钩子失败、实际检出后才发现差异或 Git 拒绝撤回时，按报错核对保留的目录或分支。以 `task.md` 为任务登记。随后需要修改业务仓时，按工作流确认具体工程、实际 Git 根和基线，复用已有登记。
+
+## 首次修改业务仓
+
+在已核验的 Home 任务下，先从原 Home 的清单定位原始 clone，读取该仓的工作流。以任务指定版本为先，其次采用业务仓约定，最后使用任务清单的 `main_branch`。有业务分支命名约定时，用 `--branch` 指定实际名称，默认用任务号。主分支、测试分支及会阻碍这些分支检出的名称留给交付。任务明确的版本用 `--start-ref`，仓内工作流给出的版本用 `--workflow-ref`。本地分支可用短名，远端跟踪分支和标签用完整 Git ref，固定提交用完整 SHA。预览给出实际目录、分支、引用、提交和绑定本次范围的 `review_id`。
+
+```bash
+python3 -B .agents/skills/ads-start/scripts/ads_start.py attach --task-id "<EXACT_ADS_ID>" \
+  --project "<FULL_PROJECT_PATH>" --preview
+```
+
+用户批准此工程的路径、分支和确切起点后，保留预览时的版本及分支参数，去掉 `--preview`，传入此前预览的 `review_id` 和实际审批。批准后的挂入通过 Git 创建分支和检出，并在业务工作树运行适用的钩子。涉及另需授权的外部动作时，先确认对应范围。仅在结果为 `attached` 后进入报告的业务工作树，并加载该仓规则。
+
+```bash
+python3 -B .agents/skills/ads-start/scripts/ads_start.py attach --task-id "<EXACT_ADS_ID>" \
+  --project "<FULL_PROJECT_PATH>" --start-commit "<APPROVED_SHA>" --review-id "<REVIEW_ID>" \
+  --approved-by "<REVIEWER>" --evidence "<ACTUAL_APPROVAL>"
+```
+
+同一工程已挂入时复用核验过的工作树。中断留下 `pending` 时，按 `task.md` 的原批准范围重新运行同一工程的 `attach`。如果已有工作树的检出成功未经确认，保持 `pending`，先核对失败原因并审阅恢复动作。目录或分支与登记不符时先报告实际状态，待证据明确后再继续。人工笔记和产物链接可以写在 `task.md` 唯一的 JSON 围栏之外。

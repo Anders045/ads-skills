@@ -1,0 +1,1217 @@
+#!/usr/bin/env python3
+"""Open or resume an ADS Home task, or select its read-only source."""
+from __future__ import annotations
+
+import argparse
+import ast
+import errno
+import fcntl
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+
+
+RULERS_DIR = {{RULERS_DIR_LITERAL}}
+INSTALLED_HOME = Path(__file__).resolve().parents[4]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(INSTALLED_HOME / RULERS_DIR / "scripts"))
+
+from rulers_lib.initialization_home import GIT_LOCATION_VARS, home_git, home_identity, validate_home_paths
+from rulers_lib.module_contracts import checked_path, identity
+from rulers_lib.reconcile import select_profile_sections
+from rulers_lib.rule_loading import build_load_bundle, references
+from rulers_lib.transactions import atomic_replace_bytes
+from rulers_lib.validation import build_runtime_context, inspect_project
+
+from home_manifest import read_manifest
+
+
+TASK_ID = re.compile(r"ads-[a-z]+(?:-[a-z]+)*-([0-9]{8})-[1-9][0-9]*")
+FULL_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+WORKFLOW = "docs/ads-home-repo-workflow.md"
+REGULAR_MODES = {b"100644", b"100755"}
+BUSINESS_SCOPE_FIELDS = (
+    "original_root", "worktree", "branch", "git_common_dir",
+    "original_git_identity", "base_ref", "base_commit",
+)
+LEDGER_OPENING = re.compile(r"^```json[ \t]*\r?$", re.MULTILINE)
+LEDGER_FENCE = re.compile(r"^```json[ \t]*\r?\n(.*?)^```[ \t]*(?=\r?$)", re.MULTILINE | re.DOTALL)
+
+
+def git(root, *args, text=True, stdin_data=None):
+    result = home_git(root, *args, text=text, stdin_data=stdin_data)
+    if result.returncode:
+        error = result.stderr if text else os.fsdecode(result.stderr)
+        raise ValueError("Git " + args[0] + " failed: " + error.strip())
+    return result.stdout
+
+
+def exact_id(value):
+    match = TASK_ID.fullmatch(value)
+    if match and len(value) <= 96:
+        try:
+            date.fromisoformat(match.group(1))
+            return value
+        except ValueError:
+            pass
+    raise ValueError("Use an exact lowercase ADS task ID, for example ads-req-20261128-1")
+
+
+def ledger_path(task_id):
+    return Path(".ads-home-repo") / "tasks" / exact_id(task_id) / "task.md"
+
+
+def _literal_ref_object(root, ref):
+    # A lookup can match different casing on macOS. Compare the stored name.
+    names = git(root, "for-each-ref", "--format=%(refname)%09%(objectname)", "--", ref, text=False)
+    expected = os.fsencode(ref)
+    for row in names.splitlines():
+        name, _, object_id = row.partition(b"\t")
+        if name == expected:
+            return object_id.decode("ascii")
+    return None
+
+
+def _exact_commit(root, ref):
+    raw_commit = FULL_SHA.fullmatch(ref) is not None
+    object_id = ref if raw_commit else _literal_ref_object(root, ref)
+    if object_id:
+        peeled = home_git(root, "rev-parse", "--verify", "--end-of-options", object_id + "^{commit}")
+        commit = peeled.stdout.strip()
+        if peeled.returncode == 0 and (not raw_commit or commit == ref):
+            return commit
+    return None
+
+
+def _confirmed_base(root, value):
+    reference = value
+    if not FULL_SHA.fullmatch(value):
+        reference = value if value.startswith("refs/heads/") else "refs/heads/" + value
+        if value.startswith("-") or home_git(root, "check-ref-format", reference).returncode:
+            raise ValueError("Specify an approved local Home branch or a full commit SHA")
+    commit = _exact_commit(root, reference)
+    if commit is None:
+        raise ValueError(f"Approved Home base is unavailable: {reference}")
+    return reference, commit
+
+
+def _committed_paths(root, commit, task_dir):
+    rows = git(root, "ls-tree", "--full-tree", "-rz", commit, text=False)
+    paths = {}
+    task_name = task_dir.as_posix().casefold()
+    for row in filter(None, rows.split(b"\0")):
+        metadata, path_bytes = row.split(b"\t", 1)
+        mode = metadata.split(b" ", 1)[0]
+        path = os.fsdecode(path_bytes)
+        key = path.casefold()
+        if key in {".ads-home-repo", ".ads-home-repo/tasks", task_name} or key.startswith(task_name + "/"):
+            raise ValueError("Home base contains a conflicting task path: " + path)
+        paths[path] = mode
+    return paths
+
+
+def _validate_base_rules(projection, navigation_exists=Path.is_file):
+    inspection = inspect_project(
+        project_root=projection, rulers_dir=RULERS_DIR,
+        navigation_exists=navigation_exists,
+    )
+    errors = [
+        f"{issue.code} {(issue.path or '').removeprefix(str(projection) + '/')}: {issue.message}"
+        for issue in inspection.issues if issue.severity == "error"
+    ]
+    if errors:
+        raise ValueError("Committed Home rules failed validation: " + "; ".join(errors))
+    context = build_runtime_context(inspection)
+    if context["blocked"] or context["phase"] != "runtime_ready":
+        raise ValueError("The committed Home rules must be runtime-ready before starting a task")
+    bundle = build_load_bundle(inspection)
+    if not bundle["within_budget"]:
+        raise ValueError("The committed Home rules exceed the runtime load budget")
+    profile = context["profile"]
+    visible_profile = select_profile_sections(
+        checked_path(projection, profile["path"], required=True).read_text(encoding="utf-8"),
+        scopes=set(profile["scopes"]), always_sections=profile["always_sections"],
+    )
+    if posixpath.relpath(WORKFLOW, RULERS_DIR) not in references(visible_profile)[1]:
+        raise ValueError("The committed Profile must point to the Home workflow in its loaded sections")
+
+
+def _configured_filter_drivers(settings):
+    values = dict(
+        entry.split(b"\n", 1) for entry in settings.split(b"\0")
+        if b"\n" in entry
+    )
+    return {key[len(b"filter."):].rsplit(b".", 1)[0] for key, value in values.items() if value}
+
+
+def _reject_checkout_filters(private_git, tracked, root):
+    settings = private_git(
+        "config", "--null", "--get-regexp", r"^filter\..*\.(smudge|process)$",
+        root=root, allow_empty=True,
+    )
+    drivers = _configured_filter_drivers(settings)
+    if not drivers:
+        return
+    filenames = b"".join(os.fsencode(path) + b"\0" for path in sorted(tracked))
+    raw = private_git("check-attr", "--cached", "--all", "-z", "--stdin",
+                      root=root, stdin_data=filenames)
+    fields = iter(raw.split(b"\0")[:-1])
+    # Git prints booleans and drivers named 'set' or 'unset' identically.
+    for path, attribute, value in zip(fields, fields, fields, strict=True):
+        if attribute == b"filter" and value in drivers:
+            raise ValueError("Home validation cannot run an external Git filter: " + os.fsdecode(path))
+
+
+def _task_excludes_file(worktree):
+    config = home_git(worktree, "config", "--null", "--path", "--get", "core.excludesFile", text=False)
+    if config.returncode not in (0, 1):
+        raise ValueError("Git could not read core.excludesFile: " + os.fsdecode(config.stderr).strip())
+    setting = config.stdout.removesuffix(b"\0")
+    if not setting:
+        return None, None
+    actual = worktree / os.fsdecode(setting)
+    # Find paths entering the actual task root and preserve their unresolved suffix.
+    # Its ancestors may be aliases. Its own files will exist only after checkout.
+    for ancestor in reversed(actual.parents):
+        relative = actual.relative_to(ancestor)
+        if relative.parts[0] == "..":
+            continue
+        try:
+            if ancestor.samefile(worktree):
+                return actual, relative
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    resolved = actual.resolve()
+    if resolved.is_relative_to(worktree):
+        return actual, resolved.relative_to(worktree)
+    return actual, None
+
+
+def _require_trackable_ledger(root, ledger, *options, index_file=None):
+    result = home_git(
+        root, *options, "check-ignore", "--verbose", "--no-index", "-z", "--stdin",
+        index_file=index_file, text=False, stdin_data=os.fsencode(ledger) + b"\0",
+    )
+    if result.returncode not in (0, 1):
+        raise ValueError(f"Git could not check the Home task ledger {ledger}: {os.fsdecode(result.stderr).strip()}")
+    if result.stdout:
+        source, line, pattern, _ = result.stdout.split(b"\0", 3)
+        # Verbose check-ignore also reports the winning negation for an unignored path.
+        if not pattern.startswith(b"!"):
+            source = Path(os.fsdecode(source))
+            if source.is_relative_to(root):
+                source = source.relative_to(root)
+            raise ValueError(f"Home task ledger {ledger} is ignored by "
+                             f"{source}:{os.fsdecode(line)} ({os.fsdecode(pattern)}). "
+                             "Review the ignore rule before opening a task.")
+
+
+def _base_paths(root, commit, task_dir):
+    paths = _committed_paths(root, commit, task_dir)
+    tracked = {path for path, mode in paths.items() if mode in REGULAR_MODES}
+    required = {
+        "AGENTS.md", "repos.yaml", WORKFLOW,
+        ".agents/skills/ads-start/SKILL.md",
+        ".agents/skills/ads-start/scripts/ads_start.py",
+        ".agents/skills/ads-start/scripts/home_manifest.py",
+        RULERS_DIR + "/scripts/validate_rulers.py",
+    }
+    missing = required - tracked
+    if missing:
+        raise ValueError("Commit the reviewed Home files before opening a task. Missing regular files: "
+                         + ", ".join(sorted(missing)))
+    rules_prefix = RULERS_DIR + "/"
+    selected = sorted(required | {path for path in paths if path.startswith(rules_prefix)})
+    seen = set()
+    for path in selected:
+        key = path.casefold()
+        relative = Path(key)
+        if (path not in tracked or key in seen or relative.is_absolute()
+            or {"..", ".git"}.intersection(relative.parts) or Path(path).as_posix() != path):
+            raise ValueError("Unsafe committed Home rules path: " + path)
+        seen.add(key)
+    return selected, tracked
+
+
+def _validate_task_checkout(worktree, git_dir, commit, selected, tracked, ledger):
+    excludes_file, local_excludes = _task_excludes_file(worktree)
+    with (
+        tempfile.TemporaryDirectory(prefix="ads-home-base-") as scratch,
+        tempfile.TemporaryDirectory(
+            prefix=".ads-home-checkout-", dir=worktree.parent if local_excludes is not None else scratch,
+        ) as checkout,
+    ):
+        projection = Path(checkout).resolve()
+        index_file = Path(scratch).resolve() / "index"
+        options = (f"--git-dir={git_dir}", "-c", "core.splitIndex=false")
+
+        def private_git(command, *arguments, root=projection, config=(), stdin_data=None, allow_empty=False):
+            result = home_git(
+                root, *options, f"--work-tree={root}", *config, command, *arguments,
+                index_file=index_file, text=False, stdin_data=stdin_data,
+            )
+            if result.returncode and not (allow_empty and result.returncode == 1):
+                raise ValueError(f"Git {command} failed during Home base validation: "
+                                 + os.fsdecode(result.stderr).strip())
+            return result.stdout
+
+        private_git("read-tree", commit)
+        _reject_checkout_filters(private_git, tracked, worktree)
+        if local_excludes is not None:
+            # Git and the task filesystem resolve checkout-local aliases and symlinks.
+            _reject_checkout_filters(private_git, tracked, projection)
+            private_git("read-tree", "--empty")
+            private_git("read-tree", "-m", "-u", "--no-recurse-submodules", commit,
+                        config=("-c", "core.excludesFile=/dev/null"))
+            excludes_file = projection / local_excludes
+            if not excludes_file.resolve().is_relative_to(projection):
+                raise ValueError(f"The configured excludes file escapes the Home task checkout: {local_excludes}. "
+                                 "Configure an external excludes file directly.")
+        else:
+            # Include only committed ignore files that can affect the exact ledger path.
+            ignore_paths = {(parent / ".gitignore").as_posix().casefold() for parent in ledger.parents}
+            paths = set(selected) | {path for path in tracked if path.casefold() in ignore_paths}
+            _reject_checkout_filters(private_git, paths, projection)
+            filenames = b"".join(os.fsencode(path) + b"\0" for path in sorted(paths))
+            private_git("checkout-index", "--stdin", "-z", stdin_data=filenames)
+        excludes = () if excludes_file is None else ("-c", f"core.excludesFile={excludes_file}")
+        _require_trackable_ledger(projection, ledger, *options, f"--work-tree={projection}", *excludes,
+                                  index_file=index_file)
+        _validate_base_rules(
+            projection, lambda path: path.relative_to(projection).as_posix() in tracked
+        )
+
+
+def _common_git_dir(root):
+    return Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").removesuffix("\n")).resolve()
+
+
+def _task_git_dir(worktree, common, ref, commit):
+    actual_root = Path(git(worktree, "rev-parse", "--show-toplevel").removesuffix("\n")).resolve()
+    git_dir = Path(git(worktree, "rev-parse", "--absolute-git-dir").removesuffix("\n")).resolve()
+    if (
+        worktree.is_symlink() or actual_root != worktree or _common_git_dir(worktree) != common
+        or git_dir.parent != common / "worktrees"
+        or git(worktree, "symbolic-ref", "--quiet", "HEAD").strip() != ref
+        or git(worktree, "rev-parse", "--verify", "HEAD").strip() != commit
+    ):
+        raise ValueError("Git created or changed a worktree with unexpected Home identity: " + str(worktree))
+    return git_dir
+
+
+def _empty_scaffold(worktree, git_dir):
+    marker = worktree / ".git"
+    admin_files = sorted(git_dir.iterdir())
+    if (
+        worktree.is_symlink() or marker.is_symlink() or not marker.is_file()
+        or {path.name for path in worktree.iterdir()} != {".git"}
+        or {"index", "index.lock", "locked"}.intersection(path.name for path in admin_files)
+    ):
+        raise ValueError("Expected an empty Home task scaffold at " + str(worktree))
+    identity = tuple((info.st_dev, info.st_ino) for info in (
+        worktree.stat(), marker.stat(), git_dir.stat(),
+    ))
+    admin_facts = []
+    for path in admin_files:
+        info = path.lstat()
+        admin_facts.append((path.name, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns))
+    return identity, admin_facts, marker.read_bytes()
+
+
+def _remove_scaffold(root, worktree, common, git_dir, ref, commit, before, new_parent):
+    if _task_git_dir(worktree, common, ref, commit) != git_dir or _empty_scaffold(worktree, git_dir) != before:
+        raise ValueError("Home task scaffold changed")
+    marker = worktree / ".git"
+    marker.unlink()
+    try:
+        # rmdir refuses to remove a directory if another process added a file.
+        worktree.rmdir()
+    except OSError:
+        with marker.open("xb") as stream:
+            stream.write(before[2])
+        raise
+    try:
+        git(root, "worktree", "remove", "--", str(worktree))
+    except ValueError:
+        if git_dir.is_dir():
+            worktree.mkdir()
+            with marker.open("xb") as stream:
+                stream.write(before[2])
+        raise
+    worktrees = git(root, "worktree", "list", "--porcelain")
+    if f"branch {ref}" in worktrees.splitlines():
+        raise ValueError("Home task branch is checked out in another worktree")
+    git(root, "update-ref", "--no-deref", "-d", ref, commit)
+    if new_parent:
+        with suppress(OSError):
+            worktree.parent.rmdir()
+
+
+def _git_hook_available(root):
+    return "hook" in git(root, "--list-cmds=builtins").splitlines()
+
+
+def _post_checkout_file(root):
+    path = git(root, "rev-parse", "--path-format=absolute", "--git-path", "hooks/post-checkout", text=False)
+    hook = Path(os.fsdecode(path.removesuffix(b"\n")))
+    return hook if os.access(hook, os.X_OK) else None
+
+
+def _optional_hook_config(root, *args):
+    result = home_git(root, "config", *args, text=False)
+    if result.returncode not in (0, 1):
+        raise ValueError(f"Git could not read hook configuration at {root}: {os.fsdecode(result.stderr).strip()}")
+    return result.stdout
+
+
+def _configured_post_checkout(root):
+    if not _git_hook_available(root):
+        return ()
+    listing = home_git(root, "hook", "list", "post-checkout", text=False)
+    if listing.returncode in (1, 129):
+        return ()
+    if listing.returncode:
+        raise ValueError(f"Git could not inspect post-checkout at {root}: {os.fsdecode(listing.stderr).strip()}")
+
+    # Git resets a hook's previous events on an empty value and moves repeats to the end.
+    events = _optional_hook_config(root, "--null", "--get-regexp", r"^hook\..*\.event$")
+    post_checkout = {}
+    for assignment in events.split(b"\0")[:-1]:
+        event, _, value = assignment.partition(b"\n")
+        if value not in (b"", b"post-checkout"):
+            continue
+        post_checkout.pop(event, None)
+        if value:
+            post_checkout[event] = None
+
+    configured = []
+    for event in post_checkout:
+        key = os.fsdecode(event).removesuffix(".event")
+        if _optional_hook_config(root, "--type=bool", "--get", key + ".enabled") != b"false\n":
+            command = git(root, "config", "--null", "--get", key + ".command", text=False)
+            configured.append((event, command))
+    return tuple(configured)
+
+
+def _checked_post_checkout_config(original, worktree):
+    original_config = _configured_post_checkout(original)
+    task_config = _configured_post_checkout(worktree)
+    if original_config and original_config != task_config:
+        raise ValueError(f"Post-checkout configuration differs between {original} and {worktree}. "
+                         "Review both Git contexts before proceeding.")
+    return task_config
+
+
+def _post_checkout_plan(original, worktree):
+    configured = _checked_post_checkout_config(original, worktree)
+    # Git chooses the original hook file. Use the task context when no original file applies.
+    return _post_checkout_file(original) or _post_checkout_file(worktree), configured
+
+
+def _check_post_checkout(result, source):
+    if result.returncode:
+        raise ValueError(f"Git post-checkout failed at {source} (exit {result.returncode}): "
+                         + os.fsdecode(result.stderr).strip())
+
+
+def _run_post_checkout(worktree, commit, plan):
+    path, configured = plan
+    args = ("0" * len(commit), commit, "1")
+    if configured:
+        if _configured_post_checkout(worktree) != configured:
+            raise ValueError(f"Post-checkout configuration changed before running Git's hook at {worktree}")
+        # Git's configured dispatcher also runs its file hook. Keep the selected original path.
+        options = ()
+        if path is not None and path != _post_checkout_file(worktree):
+            options = ("-c", f"core.hooksPath={path.parent}")
+        result = home_git(worktree, *options, "hook", "run", "post-checkout", "--", *args, text=False)
+        _check_post_checkout(result, worktree)
+        return
+    env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARS}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", LC_ALL="C")
+    invocation = {"cwd": worktree, "env": env, "stdin": subprocess.DEVNULL, "capture_output": True}
+    try:
+        result = subprocess.run([path, *args], **invocation)
+    except OSError as exc:
+        if exc.errno != errno.ENOEXEC:
+            raise
+        result = subprocess.run(["/bin/sh", path, *args], **invocation)
+    _check_post_checkout(result, path)
+
+
+def _branch_name(root, name):
+    if not name or name.startswith(("-", "refs/", "@{")):
+        raise ValueError(f"Expected a local task branch name, got {name!r}")
+    result = home_git(root, "check-ref-format", "--branch", name)
+    if result.returncode or result.stdout.removesuffix("\n") != name:
+        raise ValueError(f"Expected a local task branch name, got {name!r}")
+    return name
+
+
+def _registrations(original):
+    raw = git(original, "-c", "core.quotePath=true", "worktree", "list", "--porcelain", text=False)
+    result = []
+    for block in raw.split(b"\n\n"):
+        if not block:
+            continue
+        fields = dict(line.partition(b" ")[::2] for line in block.split(b"\n") if line)
+        path = fields[b"worktree"]
+        if path.startswith(b'"'):
+            path = ast.literal_eval("b" + path.decode("ascii"))
+        result.append({
+            "worktree": Path(os.fsdecode(path)),
+            "ref": os.fsdecode(fields.get(b"branch", b"")),
+            "head": os.fsdecode(fields.get(b"HEAD", b"")),
+            "prunable": b"prunable" in fields,
+        })
+    return result
+
+
+def _registration(original, worktree, branch):
+    ref = "refs/heads/" + branch
+    entries = _registrations(original)
+    places = [entry for entry in entries if entry["ref"] == ref]
+    if any(entry["worktree"] != worktree for entry in places):
+        locations = ", ".join(str(entry["worktree"]) for entry in places)
+        raise ValueError(f"Branch {branch} has a worktree registration at {locations}; expected {worktree}")
+    here = [entry for entry in entries if entry["worktree"] == worktree]
+    if not here:
+        return None
+    if len(here) != 1 or here[0]["ref"] != ref or here[0]["prunable"]:
+        raise ValueError(f"Unexpected Git worktree registration at {worktree}; expected branch {branch}")
+    return here[0]
+
+
+def _home_worktree(root, task_id):
+    parent = root.with_name(root.name + "-tasks")
+    if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+        raise ValueError("Home task parent must be a regular directory: " + str(parent))
+    worktree = parent / task_id
+    if worktree.is_symlink():
+        raise ValueError("Home task directory must not be a symbolic link: " + str(worktree))
+    return worktree
+
+
+def _worktree_git(original, worktree, branch):
+    registration = _registration(original, worktree, branch)
+    if not worktree.is_dir():
+        raise ValueError(f"Task worktree is missing: {worktree} ({branch})")
+    if not registration or (worktree / ".git").is_symlink() or not (worktree / ".git").is_file():
+        raise ValueError(f"Git has no matching linked-worktree registration at {worktree} ({branch})")
+    common = _common_git_dir(original)
+    ref = "refs/heads/" + branch
+    head = git(worktree, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    if head != registration["head"]:
+        raise ValueError(f"Git HEAD differs from its worktree registration at {worktree} ({branch})")
+    git_dir = _task_git_dir(worktree, common, ref, head)
+    return git_dir, head
+
+
+def _verify_baseline(record, worktree, head):
+    base = record["base_commit"]
+    if not FULL_SHA.fullmatch(base) or not FULL_SHA.fullmatch(head):
+        raise ValueError(f"Git baseline or HEAD is not a full SHA at {worktree}")
+    if git(worktree, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").strip() != base:
+        raise ValueError(f"Recorded Git baseline is unavailable at {worktree}: {base}")
+    if home_git(worktree, "merge-base", "--is-ancestor", base, head).returncode:
+        raise ValueError(f"Git HEAD {head} does not descend from baseline {base} at {worktree}")
+
+
+def _active_clean_filters(worktree):
+    settings = home_git(
+        worktree, "config", "--null", "--get-regexp", r"^filter\..*\.(clean|process)$", text=False,
+    )
+    if settings.returncode == 1:
+        return []
+    if settings.returncode:
+        raise ValueError(f"Git could not inspect external filter configuration at {worktree}")
+
+    drivers = _configured_filter_drivers(settings.stdout)
+    if not drivers:
+        return []
+    paths = git(worktree, "ls-files", "-z", text=False)
+    attributes = git(
+        worktree, "check-attr", "--all", "-z", "--stdin", text=False, stdin_data=paths,
+    )
+    fields = iter(attributes.split(b"\0")[:-1])
+    return sorted({
+        driver.decode("utf-8", errors="replace")
+        for _, name, driver in zip(fields, fields, fields, strict=True)
+        if name == b"filter" and driver in drivers
+    })
+
+
+def _working_tree_status(worktree):
+    filters = _active_clean_filters(worktree)
+    if filters:
+        return {
+            "status": None,
+            "working_tree_evidence": {
+                "state": "unavailable",
+                "reason": "Git status and unstaged diff can execute a configured external clean or process filter",
+                "external_filters": filters,
+            },
+        }
+    status = git(
+        worktree, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=dirty",
+        text=False,
+    )
+    return {"status": status.decode("utf-8", errors="replace")}
+
+
+def _worktree_report(record, git_dir, head):
+    worktree = Path(record["worktree"])
+    base = record["base_commit"]
+    _verify_baseline(record, worktree, head)
+
+    def git_evidence(command, *args):
+        return git(worktree, command, *args, text=False).decode("utf-8", errors="replace")
+
+    def diff(*args):
+        return git_evidence(
+            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary",
+            "--ignore-submodules=dirty", "--submodule=short", *args, "--",
+        )
+
+    report = {
+        **record,
+        "git_dir": str(git_dir),
+        "head": head,
+        **_working_tree_status(worktree),
+        "diff": {
+            "committed": diff(base, head),
+            "staged": diff("--cached", head),
+            "unstaged": None,
+        },
+    }
+    if report["status"] is not None:
+        report["diff"]["unstaged"] = diff()
+    return report
+
+
+def _json_object(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("Duplicate key in task ledger")
+    return record
+
+
+def _ledger_record(path, markdown, task_id):
+    matches = list(LEDGER_FENCE.finditer(markdown))
+    if len(matches) != 1 or len(LEDGER_OPENING.findall(markdown)) != 1:
+        raise ValueError(f"Task ledger must have one fenced JSON record: {path}")
+    try:
+        record = json.loads(matches[0][1], object_pairs_hook=_json_object)
+    except ValueError as exc:
+        raise ValueError(f"Invalid task ledger at {path}: {exc}") from exc
+    if (
+        not isinstance(record, dict)
+        or type(record.get("schema_version")) is not int or record["schema_version"] != 1
+        or record.get("task_id") != task_id
+        or not isinstance(record.get("home"), dict)
+        or not isinstance(record.get("repositories"), dict)
+        or not isinstance(record.get("artifacts"), list)
+        or not isinstance(record.get("authorization"), dict)
+    ):
+        raise ValueError(f"Wrong task identity or unsupported ledger schema at {path}")
+    return record, matches[0]
+
+
+@dataclass
+class Task:
+    original: Path
+    worktree: Path
+    git_dir: Path
+    head: str
+    ledger: Path
+    markdown: str
+    record: dict
+
+
+def _load_task(anchor, task_id):
+    task_id = exact_id(task_id)
+    if anchor.is_symlink() or not anchor.is_dir():
+        raise ValueError(f"Use an existing original or task Home directory: {anchor}")
+    anchor = anchor.resolve()
+    common = _common_git_dir(anchor)
+    original = common.parent
+    if home_identity(original)["git_state"] != "committed":
+        raise ValueError(f"Original Home requires a committed Git baseline: {original}")
+    worktree = _home_worktree(original, task_id)
+    if anchor not in (original, worktree):
+        raise ValueError(f"Home anchor {anchor} does not identify task {task_id} at {worktree}")
+    git_dir, head = _worktree_git(original, worktree, task_id)
+    ledger = checked_path(worktree, ledger_path(task_id).as_posix())
+    if not ledger.is_file():
+        raise ValueError(f"Task ledger is missing: {ledger}; inspect the Git registration before writing")
+    markdown = ledger.read_bytes().decode("utf-8")
+    record, _ = _ledger_record(ledger, markdown, task_id)
+    required = {
+        "original_root": str(original), "worktree": str(worktree), "branch": task_id,
+        "git_common_dir": str(common),
+    }
+    if any(record["home"].get(key) != value for key, value in required.items()):
+        raise ValueError(f"Task ledger disagrees with actual Git Home identity: {ledger}")
+    for key in ("base_ref", "base_commit"):
+        if not isinstance(record["home"].get(key), str) or not record["home"][key]:
+            raise ValueError(f"Task ledger requires home.{key}: {ledger}")
+    base_ref = record["home"]["base_ref"]
+    if base_ref != record["home"]["base_commit"] and (
+        not base_ref.startswith("refs/heads/") or home_git(worktree, "check-ref-format", base_ref).returncode
+    ):
+        raise ValueError(f"Task ledger contains an invalid Home base ref: {ledger}")
+    _verify_baseline(record["home"], worktree, head)
+    return Task(original, worktree, git_dir, head, ledger, markdown, record)
+
+
+def _inventory(root):
+    path = checked_path(root, "repos.yaml", required=True)
+    directory, repositories = read_manifest(path.read_bytes(), root)
+    return directory, {repo["path"]: repo for repo in repositories}
+
+
+def _business_origin(path):
+    if not path.is_dir():
+        raise ValueError(f"Expected a committed original business clone at {path}")
+    origin = home_identity(path)
+    if origin["git_state"] != "committed":
+        raise ValueError(f"Expected a committed original business clone at {path}")
+    return origin["git_directory"]
+
+
+def _attachment_review_id(task, project, scope):
+    git_dir = task.git_dir.stat()
+    return identity({
+        "task_id": task.record["task_id"],
+        "task_worktree": str(task.worktree),
+        "task_git_directory": [str(task.git_dir), git_dir.st_dev, git_dir.st_ino],
+        "task_base_commit": task.record["home"]["base_commit"],
+        "project": project,
+        "scope": {field: scope.get(field) for field in BUSINESS_SCOPE_FIELDS},
+    })
+
+
+def _business_path(home, value, project):
+    if not isinstance(value, str):
+        raise ValueError("Expected an absolute business Git root in task.md")
+    path = Path(value)
+    relative = path.relative_to(home)
+    project_parts = Path(project).parts
+    if (len(project_parts) < 2 or len(relative.parts) <= len(project_parts)
+        or relative.parts[-len(project_parts):] != project_parts
+        or checked_path(home, relative.as_posix()) != path):
+        raise ValueError(f"Unexpected location for business project {project}: {path}")
+    return path
+
+
+def _business_layout(task, project, record):
+    if not isinstance(record, dict) or record.get("state") not in ("pending", "attached"):
+        raise ValueError("Missing or unsupported business registration state")
+    original = _business_path(task.original, record.get("original_root"), project)
+    worktree = _business_path(task.worktree, record.get("worktree"), project)
+    original_identity = _business_origin(original)
+    common = original / ".git"
+    if record.get("git_common_dir") != str(common) or record.get("original_git_identity") != original_identity:
+        raise ValueError(f"Business Git ownership differs from the recorded original at {common}")
+    for key in ("branch", "base_ref", "base_commit"):
+        if not isinstance(record.get(key), str) or not record[key]:
+            raise ValueError(f"Business registration requires {key}")
+    _branch_name(original, record["branch"])
+    if not FULL_SHA.fullmatch(record["base_commit"]):
+        raise ValueError("Business registration requires a full baseline commit SHA")
+    base_ref = record["base_ref"]
+    if not (base_ref == record["base_commit"] or (
+        base_ref.startswith("refs/") and _repository_ref(original, base_ref) == base_ref
+    )):
+        raise ValueError(f"Business registration contains an invalid base ref: {base_ref}")
+    if record.get("review_id") != _attachment_review_id(task, project, record):
+        raise ValueError(f"Business registration disagrees with its reviewed scope at {task.ledger}")
+    return original, worktree
+
+
+def _business_report(original, worktree, record, *, allow_pending=False, include_diff=True):
+    branch = record["branch"]
+    if allow_pending and record["state"] == "pending" and not _registration(original, worktree, branch):
+        if worktree.exists():
+            raise ValueError(f"Pending business directory has no matching Git registration at {worktree}")
+        return {**record, "checkout": "missing"}
+    git_dir, head = _worktree_git(original, worktree, branch)
+    index = git_dir / "index"
+    if index.is_symlink() or not index.is_file():
+        if allow_pending and record["state"] == "pending" and not index.exists() and not index.is_symlink():
+            _verify_baseline(record, worktree, head)
+            return {**record, "git_dir": str(git_dir), "head": head, "checkout": "incomplete"}
+        raise ValueError(f"Business checkout requires a regular Git index at {worktree}")
+    if not include_diff:
+        _verify_baseline(record, worktree, head)
+        return {**record, "git_dir": str(git_dir), "head": head}
+    return _worktree_report(record, git_dir, head)
+
+
+def _task_report(task):
+    home = _worktree_report(task.record["home"], task.git_dir, task.head)
+    repositories = {}
+    for project, record in task.record["repositories"].items():
+        try:
+            original, worktree = _business_layout(task, project, record)
+            repositories[project] = _business_report(original, worktree, record, allow_pending=True)
+        except (OSError, ValueError) as exc:
+            repositories[project] = {"state": "blocked", "error": f"{project}: {exc}"}
+    return {
+        "task_id": task.record["task_id"],
+        "worktree": str(task.worktree),
+        "branch": home["branch"],
+        "base_commit": home["base_commit"],
+        "ledger": str(task.ledger),
+        "home": home,
+        "repositories": repositories,
+    }
+
+
+def _resume(root, task_id):
+    return _task_report(_load_task(root, task_id))
+
+
+def _repository_ref(original, value):
+    if FULL_SHA.fullmatch(value):
+        return value
+    ref = value if value.startswith("refs/") else "refs/heads/" + value
+    if (not value or value.startswith("-")
+        or not ref.startswith(("refs/heads/", "refs/remotes/", "refs/tags/"))
+        or home_git(original, "check-ref-format", ref).returncode):
+        raise ValueError(f"Expected a local branch, full Git ref or commit SHA, got {value!r}")
+    return ref
+
+
+def _repository_commit(original, ref):
+    commit = _exact_commit(original, ref)
+    if commit is None:
+        raise ValueError(f"Selected baseline {ref} is unavailable in {original}; confirm a local version")
+    return commit
+
+
+def _repository_base(original, repo, start_ref, workflow_ref):
+    requested = start_ref or workflow_ref
+    if requested:
+        ref = _repository_ref(original, requested)
+    else:
+        branch = repo["main_branch"]
+        ref = "refs/heads/" + branch
+        if _literal_ref_object(original, ref) is None:
+            ref = "refs/remotes/origin/" + branch
+    return ref, _repository_commit(original, ref)
+
+
+def _source_report(project, root, source, ref, commit):
+    checkout = home_git(root, "symbolic-ref", "--quiet", "HEAD")
+    if checkout.returncode not in (0, 1):
+        raise ValueError(f"Cannot read the checkout ref at {root}: {checkout.stderr.strip()}")
+    checkout_ref = checkout.stdout.strip() or None
+    checkout = home_git(root, "rev-parse", "--verify", "HEAD^{commit}")
+    checkout_head = checkout.stdout.strip() if checkout.returncode == 0 else None
+    if source == "worktree" and (checkout_ref != ref or checkout_head != commit):
+        raise ValueError(f"Checkout changed during source selection at {root}; retry")
+    return {
+        "project": project, "source": source, "root": str(root),
+        "git_common_dir": str(_common_git_dir(root)),
+        "ref": ref, "commit": commit, "checkout_ref": checkout_ref, "checkout_head": checkout_head,
+        **_working_tree_status(root),
+    }
+
+
+def _select_source(anchor, task_id, project, requested_ref):
+    task = _load_task(anchor, task_id) if task_id is not None else None
+    if not task:
+        if anchor.is_symlink():
+            raise ValueError("Home root must not be a symbolic link")
+        anchor = anchor.resolve()
+        home_identity(anchor)
+    original_home = task.original if task else anchor
+    if task and project in task.record["repositories"]:
+        record = task.record["repositories"][project]
+        original, worktree = _business_layout(task, project, record)
+        if requested_ref is None:
+            if record["state"] != "attached":
+                raise ValueError(f"Business attachment is pending in {task.ledger} for {project}")
+            checkout = _business_report(original, worktree, record, include_diff=False)
+            return _source_report(
+                project, worktree, "worktree", "refs/heads/" + record["branch"], checkout["head"],
+            )
+    else:
+        directory, originals = _inventory(original_home)
+        _, selected = _inventory(task.worktree) if task else (directory, originals)
+        if project not in originals or project not in selected:
+            raise ValueError(f"Exact project {project!r} must be registered in the applicable repos.yaml")
+        original = checked_path(original_home, directory + "/" + project)
+        if not original.is_dir() or home_identity(original)["git_state"] == "no-git":
+            raise ValueError(f"Expected an original business clone at {original}")
+        if requested_ref is None:
+            ref, commit = _repository_base(original, selected[project], None, None)
+            return _source_report(project, original, "commit", ref, commit)
+    ref = _repository_ref(original, requested_ref)
+    return _source_report(project, original, "commit", ref, _repository_commit(original, ref))
+
+
+def _check_delivery_branch(project, branch, *repo_entries):
+    selected = branch.casefold()
+    for entry in repo_entries:
+        for field in ("main_branch", "test_branch"):
+            destination = entry.get(field)
+            if destination is None:
+                continue
+            reserved = destination.casefold()
+            if selected == reserved or selected.startswith(reserved + "/") or reserved.startswith(selected + "/"):
+                raise ValueError(f"Task branch {branch} overlaps registered delivery branch {destination} for {project}")
+
+
+def _attach_proposal(task, project, args):
+    original_sources, original_repos = _inventory(task.original)
+    _, task_repos = _inventory(task.worktree)
+    if project not in original_repos or project not in task_repos:
+        raise ValueError(f"Exact project {project!r} must be registered in the original and task repos.yaml")
+    original = checked_path(task.original, original_sources + "/" + project)
+    worktree = checked_path(task.worktree, "sources/" + project)
+    original_identity = _business_origin(original)
+    branch = _branch_name(original, args.branch or task.record["task_id"])
+    _check_delivery_branch(project, branch, original_repos[project], task_repos[project])
+    _attach_target(task, worktree)
+    _registration(original, worktree, branch)
+    if _local_branch_head(original, branch):
+        raise ValueError(f"Business branch {branch} already exists without a task registration in {original}")
+    ref, commit = _repository_base(original, task_repos[project], args.start_ref, args.workflow_ref)
+    scope = {
+        "original_root": str(original), "worktree": str(worktree),
+        "branch": branch, "git_common_dir": str(original / ".git"),
+        "original_git_identity": original_identity,
+        "base_ref": ref, "base_commit": commit,
+    }
+    return {**scope, "state": "proposed", "review_id": _attachment_review_id(task, project, scope)}
+
+
+def _attach_target(task, worktree):
+    relative = worktree.relative_to(task.worktree)
+    if relative.parts[0].casefold() == ".ads-home-repo":
+        raise ValueError(f"Business worktree overlaps the Home task ledger: {worktree}")
+    validate_home_paths(task.worktree, RULERS_DIR, [relative.as_posix()])
+    for parent in worktree.parents:
+        if parent == task.worktree:
+            break
+        if (parent / ".git").exists() or (parent / ".git").is_symlink():
+            raise ValueError(f"Worktree parent is already a Git root: {parent}")
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"Worktree parent is not a directory: {parent}")
+    if (git(task.worktree, "ls-files", "-z", "--", relative.as_posix(), text=False)
+        or home_git(task.worktree, "check-ignore", "--quiet", "--", relative.as_posix() + "/").returncode):
+        raise ValueError(f"Business worktree requires an ignored, untracked path in the task Home: {worktree}")
+    if worktree.exists():
+        raise ValueError(f"Business worktree directory already exists without a matching task registration: {worktree}")
+
+
+def _local_branch_head(original, branch):
+    ref = "refs/heads/" + branch
+    head = home_git(original, "rev-parse", "--verify", "--quiet", "--end-of-options", ref)
+    return head.stdout.strip() if head.returncode == 0 else None
+
+
+def _attach_approval(args, proposal):
+    if not args.approved_by.strip() or not args.evidence.strip():
+        raise ValueError("First business attachment requires explicit approval with approved-by and evidence")
+    if args.start_commit != proposal["base_commit"]:
+        raise ValueError(f"Use the exact approved start commit {proposal['base_commit']} for {proposal['base_ref']}")
+    if args.review_id != proposal["review_id"]:
+        raise ValueError("The approved review ID must match the current attach preview")
+    return {"approved_by": args.approved_by, "evidence": args.evidence}
+
+
+def _registered_selection(original, record, args):
+    requested = args.start_ref or args.workflow_ref
+    if (
+        (args.branch is not None and args.branch != record["branch"])
+        or (args.start_commit is not None and args.start_commit != record["base_commit"])
+        or (args.review_id is not None and args.review_id != record["review_id"])
+        or (requested is not None and _repository_ref(original, requested) not in {
+            record["base_ref"], record["base_commit"],
+        })
+    ):
+        raise ValueError(f"Existing business registration uses {record['branch']} at {record['base_ref']} "
+                         f"({record['base_commit']}); reuse that scope")
+
+
+@contextmanager
+def _task_lock(git_dir):
+    descriptor = os.open(git_dir / "ads-start.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("Another business attachment is in progress for this Home task") from exc
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _save_ledger(task):
+    path = checked_path(task.worktree, task.ledger.relative_to(task.worktree).as_posix(), required=True)
+    if path.read_bytes() != task.markdown.encode("utf-8"):
+        raise ValueError(f"Task ledger changed while attaching a repository: {path}; retry after inspection")
+    _, match = _ledger_record(path, task.markdown, task.record["task_id"])
+    body = json.dumps(task.record, ensure_ascii=False, indent=2) + "\n"
+    if "\r\n" in match[1]:
+        body = body.replace("\n", "\r\n")
+    markdown = task.markdown[:match.start(1)] + body + task.markdown[match.end(1):]
+    atomic_replace_bytes(path, markdown.encode("utf-8"))
+    task.markdown = markdown
+
+
+def _set_checkout_unconfirmed(task, record, unconfirmed):
+    if record.get("checkout_unconfirmed", False) == unconfirmed:
+        return
+    if unconfirmed:
+        record["checkout_unconfirmed"] = True
+    else:
+        record.pop("checkout_unconfirmed", None)
+    _save_ledger(task)
+
+
+def _complete_attachment(task, project, record, original, worktree):
+    branch, base = record["branch"], record["base_commit"]
+    registration = _registration(original, worktree, branch)
+    if registration is None:
+        _, original_repos = _inventory(task.original)
+        _, task_repos = _inventory(task.worktree)
+        _check_delivery_branch(project, branch, original_repos.get(project, {}), task_repos.get(project, {}))
+        _attach_target(task, worktree)
+        existing = _local_branch_head(original, branch)
+        if existing is not None and existing != base:
+            raise ValueError(f"Pending task branch {branch} moved from {base} to {existing} in {original}")
+        add = ("--", str(worktree), branch) if existing else ("-b", branch, "--", str(worktree), base)
+        _set_checkout_unconfirmed(task, record, False)
+        # Dispatch any selected post-checkout ourselves, after the ledger records the pending check.
+        checkout = home_git(original, "-c", "submodule.recurse=false", "worktree", "add", "--no-checkout", *add)
+        if checkout.returncode:
+            _set_checkout_unconfirmed(task, record, True)
+            raise ValueError(f"Git worktree add failed at {worktree} (exit {checkout.returncode}): "
+                             + checkout.stderr.strip())
+    elif record.get("checkout_unconfirmed"):
+        raise ValueError(f"Git checkout success is unconfirmed at {worktree}. "
+                         "Inspect the checkout and its hooks before recovery.")
+    git_dir, head = _worktree_git(original, worktree, branch)
+    if (git_dir / "index.lock").exists():
+        raise ValueError(f"Checkout index is locked at {worktree}; inspect before retrying")
+    if registration is None or not (git_dir / "index").exists():
+        _empty_scaffold(worktree, git_dir)
+        if head != base:
+            raise ValueError(f"Incomplete business checkout has an unexpected HEAD at {worktree}: {head}")
+        try:
+            git(worktree, "read-tree", "-m", "-u", "--no-recurse-submodules", base)
+            plan = _post_checkout_plan(original, worktree)
+        except (OSError, ValueError):
+            _set_checkout_unconfirmed(task, record, True)
+            raise
+        if any(plan):
+            _set_checkout_unconfirmed(task, record, True)
+            _run_post_checkout(worktree, base, plan)
+    elif any(_post_checkout_plan(original, worktree)):
+        raise ValueError(f"Git checkout success is unconfirmed at {worktree}. "
+                         "Inspect the checkout and its hooks before recovery.")
+    record.pop("checkout_unconfirmed", None)
+    return _business_report(original, worktree, record)
+
+
+def _attach(task_root, task_id, project, args):
+    task = _load_task(task_root, task_id)
+    record = task.record["repositories"].get(project)
+    if record is not None:
+        original, worktree = _business_layout(task, project, record)
+        _registered_selection(original, record, args)
+        if record["state"] == "attached":
+            return {"operation": "reused", **_business_report(original, worktree, record)}
+        if args.preview:
+            return _business_report(original, worktree, record, allow_pending=True)
+    else:
+        proposal = _attach_proposal(task, project, args)
+        if args.preview:
+            return proposal
+        _attach_approval(args, proposal)
+
+    with _task_lock(task.git_dir):
+        task = _load_task(task_root, task_id)
+        record = task.record["repositories"].get(project)
+        if record is None:
+            proposal = _attach_proposal(task, project, args)
+            authorization = _attach_approval(args, proposal)
+            record = {**proposal, "state": "pending", "authorization": authorization}
+            task.record["repositories"][project] = record
+            _save_ledger(task)
+        original, worktree = _business_layout(task, project, record)
+        _registered_selection(original, record, args)
+        if record["state"] == "attached":
+            return {"operation": "reused", **_business_report(original, worktree, record)}
+        approval = record.get("authorization")
+        if (not isinstance(approval, dict) or any(
+            not isinstance(approval.get(key), str) or not approval[key].strip()
+            for key in ("approved_by", "evidence")
+        )):
+            raise ValueError(f"Pending business attachment lacks its original approval at {task.ledger}")
+        try:
+            report = _complete_attachment(task, project, record, original, worktree)
+            record["state"] = "attached"
+            _save_ledger(task)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"Business attachment is pending in {task.ledger} for {project}: {exc}") from exc
+        return {**report, "state": "attached", "operation": "attached"}
+
+
+def start(root, task_id, base, approved_by, evidence):
+    task_id = exact_id(task_id)
+    if root.is_symlink():
+        raise ValueError("Home root must not be a symbolic link")
+    root = root.resolve()
+    origin = home_identity(root)
+    if origin["git_state"] == "no-git":
+        raise ValueError("Git must be initialized in the original Home with its own authorization")
+    if origin["git_state"] == "git-unborn":
+        raise ValueError("There is no committed Home base. Review and commit the Home files separately")
+    ref = "refs/heads/" + task_id
+    worktree = _home_worktree(root, task_id)
+    if worktree.exists() or home_git(root, "show-ref", "--verify", "--quiet", ref).returncode == 0:
+        task = _load_task(root, task_id)
+        existing = task.record["home"]
+        if base != existing["base_commit"] and base not in {
+            existing["base_ref"], existing["base_ref"].removeprefix("refs/heads/"),
+        }:
+            raise ValueError(f"Existing task {task_id} is registered at {existing['base_ref']} "
+                             f"({existing['base_commit']}); use resume or its recorded base")
+        return {**_task_report(task), "status": "reused"}
+    if not approved_by.strip() or not evidence.strip():
+        raise ValueError("Home task start requires explicit approval with approved-by and evidence")
+    reference, commit = _confirmed_base(root, base)
+    ledger = ledger_path(task_id)
+    selected, tracked = _base_paths(root, commit, ledger.parent)
+    new_parent = not worktree.parent.exists()
+    common = _common_git_dir(root)
+    try:
+        git(root, "worktree", "add", "--no-checkout", "-b", task_id, "--", str(worktree), commit)
+    except ValueError as exc:
+        raise ValueError(f"Home worktree creation failed at {worktree} ({ref}): {exc}") from exc
+    git_dir = _task_git_dir(worktree, common, ref, commit)
+    before = _empty_scaffold(worktree, git_dir)
+    try:
+        _validate_task_checkout(worktree, git_dir, commit, selected, tracked, ledger)
+        _checked_post_checkout_config(root, worktree)
+    except Exception as exc:
+        try:
+            _remove_scaffold(root, worktree, common, git_dir, ref, commit, before, new_parent)
+        except (OSError, ValueError) as cleanup:
+            raise ValueError(f"{exc}. Cleanup stopped for {worktree} ({ref}): {cleanup}") from cleanup
+        raise ValueError(str(exc)) from exc
+
+    if _task_git_dir(worktree, common, ref, commit) != git_dir or _empty_scaffold(worktree, git_dir) != before:
+        raise ValueError("Home task scaffold changed before checkout: " + str(worktree))
+    try:
+        git(worktree, "read-tree", "-m", "-u", "--no-recurse-submodules", commit)
+        plan = _post_checkout_plan(root, worktree)
+        if any(plan):
+            _run_post_checkout(worktree, commit, plan)
+        if _task_git_dir(worktree, common, ref, commit) != git_dir:
+            raise ValueError("Home task Git directory changed during checkout")
+        _require_trackable_ledger(worktree, ledger)
+        _validate_base_rules(worktree)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Task checkout at {worktree} ({ref}) requires inspection: {exc}") from exc
+
+    text_path = worktree / ledger
+    for path in text_path.parents:
+        if path == worktree:
+            break
+        if path.is_symlink():
+            raise ValueError("Unsafe task ledger path: " + str(path))
+    text_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema_version": 1,
+        "task_id": task_id,
+        "home": {
+            "original_root": str(root),
+            "worktree": str(worktree),
+            "branch": task_id,
+            "git_common_dir": str(common),
+            "base_ref": reference,
+            "base_commit": commit,
+        },
+        "repositories": {},
+        "artifacts": [],
+        "authorization": {"approved_by": approved_by, "evidence": evidence},
+    }
+    with text_path.open("x", encoding="utf-8") as stream:
+        stream.write("# ADS 任务 `" + task_id + "`\n\n```json\n")
+        stream.write(json.dumps(record, ensure_ascii=False, indent=2))
+        stream.write("\n```\n")
+    return {
+        "task_id": task_id,
+        "worktree": str(worktree),
+        "branch": task_id,
+        "base_commit": commit,
+        "ledger": str(text_path),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    create = commands.add_parser("start")
+    create.add_argument("--home-root", required=True, type=Path)
+    create.add_argument("--task-id", required=True)
+    create.add_argument("--base", required=True)
+    create.add_argument("--approved-by", default="")
+    create.add_argument("--evidence", default="")
+    resume = commands.add_parser("resume", help="Verify an existing task without changing Git or the ledger")
+    resume.add_argument("--home-root", type=Path, default=INSTALLED_HOME)
+    resume.add_argument("--task-id", required=True)
+    source = commands.add_parser("source", help="Report where to read one project's work files or fixed commit")
+    source.add_argument("--home-root", type=Path, default=INSTALLED_HOME)
+    source.add_argument("--task-id")
+    source.add_argument("--project", required=True)
+    source.add_argument("--ref")
+    attach = commands.add_parser("attach", help="Review or attach a single business repository")
+    attach.add_argument("--home-root", type=Path, default=INSTALLED_HOME)
+    attach.add_argument("--task-id", required=True)
+    attach.add_argument("--project", required=True)
+    attach.add_argument("--preview", action="store_true")
+    attach.add_argument("--branch")
+    attach.add_argument("--start-ref")
+    attach.add_argument("--workflow-ref")
+    attach.add_argument("--start-commit")
+    attach.add_argument("--review-id")
+    attach.add_argument("--approved-by", default="")
+    attach.add_argument("--evidence", default="")
+    args = parser.parse_args()
+    try:
+        root = args.home_root.expanduser()
+        if args.command == "start":
+            result = start(root, args.task_id, args.base, args.approved_by, args.evidence)
+        elif args.command == "resume":
+            result = _resume(root, args.task_id)
+        elif args.command == "source":
+            result = _select_source(root, args.task_id, args.project, args.ref)
+        else:
+            result = _attach(root, args.task_id, args.project, args)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    errors = [repo["error"] for repo in result.get("repositories", {}).values() if repo["state"] == "blocked"]
+    for error in errors:
+        print(f"ERROR: {error}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
